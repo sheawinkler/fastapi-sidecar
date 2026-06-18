@@ -542,6 +542,130 @@ def _load_history(path: Path, limit: int = 25) -> list[dict[str, Any]]:
     return rows[-limit:]
 
 
+def _count_mapping(value: Any) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for key, raw_count in value.items():
+        label = str(key or "").strip()
+        if not label:
+            continue
+        counts[label] = _safe_int(raw_count, 0)
+    return counts
+
+
+def _source_regime_summary(
+    payload: dict[str, Any],
+    *,
+    shadow_rows: int,
+    executed_rows: int,
+) -> dict[str, Any]:
+    shadow_counts = _count_mapping(payload.get("source_provenance_class_counts_shadow"))
+    executed_counts = _count_mapping(
+        payload.get("source_provenance_class_counts_executed")
+    )
+    overall_counts = _count_mapping(
+        payload.get("source_provenance_class_counts_overall")
+    )
+    yellowstone_shadow_rows = _safe_int(
+        payload.get("yellowstone_authoritative_shadow_rows"),
+        shadow_counts.get("yellowstone_authoritative", 0),
+    )
+    yellowstone_executed_rows = _safe_int(
+        payload.get("yellowstone_authoritative_executed_rows"),
+        executed_counts.get("yellowstone_authoritative", 0),
+    )
+    shadow_total = sum(shadow_counts.values()) or max(0, shadow_rows)
+    executed_total = sum(executed_counts.values()) or max(0, executed_rows)
+    yellowstone_total = yellowstone_shadow_rows + yellowstone_executed_rows
+    total_rows = shadow_total + executed_total
+    yellowstone_shadow_share = (
+        round(yellowstone_shadow_rows / float(shadow_total), 6)
+        if shadow_total > 0
+        else None
+    )
+    yellowstone_executed_share = (
+        round(yellowstone_executed_rows / float(executed_total), 6)
+        if executed_total > 0
+        else None
+    )
+    yellowstone_total_share = (
+        round(yellowstone_total / float(total_rows), 6) if total_rows > 0 else None
+    )
+    if total_rows <= 0:
+        regime = "unknown"
+    elif yellowstone_total_share is not None and yellowstone_total_share >= 0.95:
+        regime = "yellowstone_authoritative"
+    elif yellowstone_total > 0:
+        regime = "mixed_source"
+    else:
+        regime = "non_yellowstone_or_unattributed"
+    return {
+        "regime": regime,
+        "source_health_state": "not_reported_by_trainer_artifacts",
+        "yellowstone_authoritative_shadow_rows": yellowstone_shadow_rows,
+        "yellowstone_authoritative_executed_rows": yellowstone_executed_rows,
+        "yellowstone_shadow_share": yellowstone_shadow_share,
+        "yellowstone_executed_share": yellowstone_executed_share,
+        "yellowstone_total_share": yellowstone_total_share,
+        "source_provenance_class_counts_shadow": shadow_counts,
+        "source_provenance_class_counts_executed": executed_counts,
+        "source_provenance_class_counts_overall": overall_counts,
+        "mixed_event_flow_shadow_rows": _safe_int(
+            payload.get("mixed_event_flow_shadow_rows"),
+            shadow_counts.get("mixed_event_flow", 0),
+        ),
+        "legacy_or_unattributed_rows": _safe_int(
+            payload.get("legacy_or_unattributed_rows"),
+            overall_counts.get("legacy_or_unattributed", 0),
+        ),
+    }
+
+
+def _source_regime_comparison(
+    *,
+    active: dict[str, Any],
+    candidate_attestation: dict[str, Any],
+) -> dict[str, Any]:
+    training = candidate_attestation.get("training") or {}
+    active_summary = _source_regime_summary(
+        active,
+        shadow_rows=_safe_int(active.get("shadow_rows"), 0),
+        executed_rows=_safe_int(active.get("executed_rows"), 0),
+    )
+    candidate_summary = _source_regime_summary(
+        candidate_attestation,
+        shadow_rows=_safe_int(training.get("shadow_rows"), 0),
+        executed_rows=_safe_int(training.get("executed_rows"), 0),
+    )
+    active_share = active_summary.get("yellowstone_total_share")
+    candidate_share = candidate_summary.get("yellowstone_total_share")
+    share_delta = (
+        round(float(candidate_share) - float(active_share), 6)
+        if active_share is not None and candidate_share is not None
+        else None
+    )
+    source_regime_shift = bool(share_delta is not None and share_delta < -0.05)
+    return {
+        "diagnostic_only": True,
+        "source_health_state": "not_reported_by_trainer_artifacts",
+        "active": active_summary,
+        "candidate": candidate_summary,
+        "yellowstone_total_share_delta": share_delta,
+        "source_regime_shift": source_regime_shift,
+        "source_regime_comparable": share_delta is not None,
+        "interpretation": (
+            "candidate_source_mix_degraded_vs_active"
+            if source_regime_shift
+            else (
+                "source_mix_not_degraded_vs_active"
+                if share_delta is not None
+                else "source_mix_comparison_unavailable"
+            )
+        ),
+    }
+
+
 def _read_archive_manifests(archive_root: Path) -> list[dict[str, Any]]:
     manifests: list[dict[str, Any]] = []
     if not archive_root.exists():
@@ -1144,6 +1268,14 @@ class PredictiveTrainerManager:
             "selected_shadow_row_count",
             "selected_executed_row_count",
             "selected_total_training_rows",
+            "source_provenance_class_counts_shadow",
+            "source_provenance_class_counts_executed",
+            "source_provenance_class_counts_overall",
+            "yellowstone_authoritative_shadow_rows",
+            "yellowstone_authoritative_executed_rows",
+            "mixed_event_flow_shadow_rows",
+            "legacy_or_unattributed_rows",
+            "source_regime",
             "shadow_corpus_instance_id",
             "shadow_corpus_created_at",
             "shadow_corpus_family_id",
@@ -3208,7 +3340,26 @@ class PredictiveTrainerManager:
         training_section = training.get("training") or {}
         validation_section = training.get("validation") or {}
         data_quality = model.get("data_quality") or {}
-        return {
+        source_payload = {
+            "source_provenance_class_counts_shadow": model.get(
+                "source_provenance_class_counts_shadow"
+            ),
+            "source_provenance_class_counts_executed": model.get(
+                "source_provenance_class_counts_executed"
+            ),
+            "source_provenance_class_counts_overall": model.get(
+                "source_provenance_class_counts_overall"
+            ),
+            "yellowstone_authoritative_shadow_rows": model.get(
+                "yellowstone_authoritative_shadow_rows"
+            ),
+            "yellowstone_authoritative_executed_rows": model.get(
+                "yellowstone_authoritative_executed_rows"
+            ),
+            "mixed_event_flow_shadow_rows": model.get("mixed_event_flow_shadow_rows"),
+            "legacy_or_unattributed_rows": model.get("legacy_or_unattributed_rows"),
+        }
+        active = {
             "model_path": str(self.config.model_path),
             "training_path": str(self.config.training_path),
             "calibration_path": str(self.config.calibration_path),
@@ -3289,6 +3440,15 @@ class PredictiveTrainerManager:
             "calibration_rows": _safe_int(calibration.get("rows"), 0),
             "executed_prior_audit": model.get("executed_prior_audit"),
         }
+        active.update(
+            {key: value for key, value in source_payload.items() if value is not None}
+        )
+        active["source_regime"] = _source_regime_summary(
+            active,
+            shadow_rows=_safe_int(active.get("shadow_rows"), 0),
+            executed_rows=_safe_int(active.get("executed_rows"), 0),
+        )
+        return active
 
     def _is_repo_launch_ready(self, repo_state: dict[str, Any]) -> bool:
         return bool(
@@ -3556,6 +3716,10 @@ class PredictiveTrainerManager:
         candidate_negative = _safe_int(validation.get("negative_rows"), 0)
         candidate_total = max(1, candidate_positive + candidate_negative)
         candidate_positive_share = candidate_positive / float(candidate_total)
+        source_regime_diagnostic = _source_regime_comparison(
+            active=active,
+            candidate_attestation=candidate_attestation,
+        )
 
         active_positive = _safe_int(active.get("positive_rows"), 0)
         active_negative = _safe_int(active.get("negative_rows"), 0)
@@ -3818,6 +3982,7 @@ class PredictiveTrainerManager:
             "candidate_p_positive_after_cost_brier": candidate_brier,
             "active_p_positive_after_cost_brier": active_brier,
             "p_positive_brier_additive_tolerance": brier_additive_tolerance,
+            "source_regime_diagnostic": source_regime_diagnostic,
         }
 
     def _promotion_blocked_reason(
@@ -4615,9 +4780,15 @@ class PredictiveTrainerManager:
         latest_completed_promotion_state = (
             str(latest_completed_promotion.get("state") or "").strip() or None
         )
+        latest_completed_gate_result = latest_completed_promotion.get("gate_result")
+        latest_completed_source_regime_diagnostic = (
+            latest_completed_gate_result.get("source_regime_diagnostic")
+            if isinstance(latest_completed_gate_result, dict)
+            else None
+        )
         latest_completed_promotion_gate_blocked_reason = (
             self._promotion_gate_blocked_reason(
-                latest_completed_promotion.get("gate_result"),
+                latest_completed_gate_result,
                 missing_blocks=False,
             )
         )
@@ -4721,6 +4892,9 @@ class PredictiveTrainerManager:
             "latest_completed_promotion_state": latest_completed_promotion_state,
             "latest_completed_promotion_gate_blocked_reason": (
                 latest_completed_promotion_gate_blocked_reason
+            ),
+            "latest_completed_source_regime_diagnostic": (
+                latest_completed_source_regime_diagnostic
             ),
             "effective_promotion_state": effective_promotion_state,
             "model_freshness_state": model_freshness_state,

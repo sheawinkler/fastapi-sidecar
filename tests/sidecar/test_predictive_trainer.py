@@ -614,6 +614,61 @@ def test_evaluate_candidate_waives_row_counts_for_non_comparable_runtime_corpus(
     )
 
 
+def test_evaluate_candidate_reports_source_regime_shift_without_gate_issue(
+    tmp_path: Path,
+):
+    manager = PredictiveTrainerManager(_make_config(tmp_path))
+    active = {
+        "training_rows": 100,
+        "shadow_rows": 90,
+        "executed_rows": 10,
+        "positive_rows": 60,
+        "negative_rows": 40,
+        "calibration_global_mae_sol": 0.8,
+        "p_positive_after_cost_brier": 0.2,
+        "source_provenance_class_counts_shadow": {"yellowstone_authoritative": 90},
+        "source_provenance_class_counts_executed": {"yellowstone_authoritative": 10},
+        "yellowstone_authoritative_shadow_rows": 90,
+        "yellowstone_authoritative_executed_rows": 10,
+    }
+    candidate_model = {
+        "calibration": {
+            "global_mae_sol": 0.7,
+            "tradeability_head_brier": {"p_positive_after_cost": 0.18},
+        }
+    }
+    candidate_attestation = {
+        "training": {"rows": 120, "shadow_rows": 110, "executed_rows": 10},
+        "validation": {"positive_rows": 78, "negative_rows": 42},
+        "source_provenance_class_counts_shadow": {
+            "yellowstone_authoritative": 40,
+            "mixed_event_flow": 70,
+        },
+        "source_provenance_class_counts_executed": {
+            "yellowstone_authoritative": 2,
+            "mixed_event_flow": 8,
+        },
+        "yellowstone_authoritative_shadow_rows": 40,
+        "yellowstone_authoritative_executed_rows": 2,
+    }
+
+    result = manager._evaluate_candidate(
+        active=active,
+        candidate_model=candidate_model,
+        candidate_attestation=candidate_attestation,
+    )
+
+    assert result["ok"] is True
+    assert result["issues"] == []
+    diagnostic = result["source_regime_diagnostic"]
+    assert diagnostic["diagnostic_only"] is True
+    assert diagnostic["source_regime_shift"] is True
+    assert diagnostic["interpretation"] == "candidate_source_mix_degraded_vs_active"
+    assert diagnostic["active"]["regime"] == "yellowstone_authoritative"
+    assert diagnostic["candidate"]["regime"] == "mixed_source"
+    assert diagnostic["yellowstone_total_share_delta"] == -0.65
+
+
 def test_evaluate_candidate_waives_row_counts_for_advanced_same_corpus_quality_gain(
     tmp_path: Path,
 ):
@@ -1069,6 +1124,54 @@ def test_build_attestation_carries_provenance_summary(tmp_path: Path):
     assert attestation["training"]["selected_executed_row_count"] == 2
     assert attestation["training"]["selected_total_training_rows"] == 12
     assert attestation["executed_prior_audit"][0]["mint"] == "mint-a"
+
+
+def test_active_artifacts_carry_compact_source_regime(tmp_path: Path):
+    manager = PredictiveTrainerManager(_make_config(tmp_path))
+    manager.config.training_path.write_text(
+        json.dumps(
+            {
+                "training": {"rows": 12, "shadow_rows": 10, "executed_rows": 2},
+                "validation": {
+                    "positive_rows": 8,
+                    "negative_rows": 4,
+                    "trained_at": "2026-04-08T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manager.config.model_path.write_text(
+        json.dumps(
+            {
+                "source_provenance_class_counts_shadow": {
+                    "yellowstone_authoritative": 9,
+                    "mixed_event_flow": 1,
+                },
+                "source_provenance_class_counts_executed": {
+                    "yellowstone_authoritative": 2
+                },
+                "yellowstone_authoritative_shadow_rows": 9,
+                "yellowstone_authoritative_executed_rows": 2,
+                "mixed_event_flow_shadow_rows": 1,
+                "legacy_or_unattributed_rows": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    active = manager._active_artifacts()
+    compact = manager._compact_active_model_payload(active)
+
+    assert active["source_regime"]["regime"] == "mixed_source"
+    assert active["source_regime"]["yellowstone_total_share"] == 0.916667
+    assert compact["source_provenance_class_counts_shadow"] == {
+        "yellowstone_authoritative": 9,
+        "mixed_event_flow": 1,
+    }
+    assert compact["source_regime"]["source_health_state"] == (
+        "not_reported_by_trainer_artifacts"
+    )
 
 
 @pytest.mark.asyncio
@@ -2065,6 +2168,10 @@ def test_health_payload_reports_current_when_latest_run_gated_no_change(tmp_path
                         "training_rows_not_improved",
                         "shadow_rows_not_improved",
                     ],
+                    "source_regime_diagnostic": {
+                        "diagnostic_only": True,
+                        "interpretation": "candidate_source_mix_degraded_vs_active",
+                    },
                 },
             },
         },
@@ -2090,6 +2197,10 @@ def test_health_payload_reports_current_when_latest_run_gated_no_change(tmp_path
     assert payload["latest_completed_promotion_state"] == "gated_off"
     assert payload["model_freshness_state"] == "current_gated_no_change"
     assert payload["shadow_row_lag_vs_active_model"] == 60
+    assert payload["latest_completed_source_regime_diagnostic"] == {
+        "diagnostic_only": True,
+        "interpretation": "candidate_source_mix_degraded_vs_active",
+    }
 
 
 def test_health_payload_sanitizes_promoted_gate_failed_latest_run(tmp_path: Path):
