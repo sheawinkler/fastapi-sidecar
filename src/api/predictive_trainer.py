@@ -724,6 +724,7 @@ class PredictiveTrainerConfig:
     promotion_metric_additive_tolerance_fraction: float = 0.01
     promotion_mae_additive_tolerance_sol: float = 0.00002
     promotion_brier_additive_tolerance: float = 0.0015
+    enable_shadow_outcome_sol_regime_features: bool = False
 
     @property
     def runs_dir(self) -> Path:
@@ -1024,6 +1025,10 @@ class PredictiveTrainerConfig:
             ),
             shadow_source=shadow_source,
             runtime_analytics_db_path=runtime_analytics_db_path,
+            enable_shadow_outcome_sol_regime_features=_env_bool(
+                "PREDICTIVE_TRAIN_ENABLE_SHADOW_OUTCOME_SOL_REGIME_FEATURES",
+                False,
+            ),
         )
 
 
@@ -2264,6 +2269,9 @@ class PredictiveTrainerManager:
                 "stale_running_grace_secs": self.config.stale_running_grace_secs,
                 "min_new_shadow_rows_to_trigger": self.config.min_new_shadow_rows_to_trigger,
                 "max_staleness_secs": self.config.max_staleness_secs,
+                "enable_shadow_outcome_sol_regime_features": (
+                    self.config.enable_shadow_outcome_sol_regime_features
+                ),
             },
             "paths": {
                 "run_dir": str(self._run_dir(run_id)),
@@ -3940,6 +3948,11 @@ class PredictiveTrainerManager:
                     candidate_mae_improved or candidate_brier_improved
                 ):
                     issues.append("row_count_regression_without_full_quality_improvement")
+        shadow_outcome_sol_regime_research_only = bool(
+            self.config.enable_shadow_outcome_sol_regime_features
+        )
+        if shadow_outcome_sol_regime_research_only:
+            issues.insert(0, "shadow_outcome_sol_regime_features_research_only")
         row_count_gate_waiver_reason = None
         if waived_row_count_issues:
             row_count_gate_waiver_reason = (
@@ -3983,6 +3996,12 @@ class PredictiveTrainerManager:
             "active_p_positive_after_cost_brier": active_brier,
             "p_positive_brier_additive_tolerance": brier_additive_tolerance,
             "source_regime_diagnostic": source_regime_diagnostic,
+            "shadow_outcome_sol_regime_features_research_only": (
+                shadow_outcome_sol_regime_research_only
+            ),
+            "runtime_feature_parity_required_before_promotion": (
+                shadow_outcome_sol_regime_research_only
+            ),
         }
 
     def _promotion_blocked_reason(
@@ -4245,6 +4264,8 @@ class PredictiveTrainerManager:
                     else str(self.config.shadow_max_raw_entries)
                 ),
             )
+            if self.config.enable_shadow_outcome_sol_regime_features:
+                train_cmd.append("--enable-shadow-outcome-sol-regime-features")
             train_returncode, train_stdout, train_stderr = self._run_logged_subprocess(
                 cmd=train_cmd,
                 cwd=self.config.algo_repo_dir,

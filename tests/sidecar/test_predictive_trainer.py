@@ -223,6 +223,9 @@ def test_from_env_accepts_numeric_truthy_flags(
     monkeypatch.setenv("SIDECAR_PREDICTIVE_TRAINER_MIN_NEW_SHADOW_ROWS", "125")
     monkeypatch.setenv("SIDECAR_PREDICTIVE_TRAINER_SHADOW_MAX_RAW_ENTRIES", "0")
     monkeypatch.setenv(
+        "PREDICTIVE_TRAIN_ENABLE_SHADOW_OUTCOME_SOL_REGIME_FEATURES", "true"
+    )
+    monkeypatch.setenv(
         "SIDECAR_PREDICTIVE_SHADOW_SNAPSHOT_TMPDIR",
         str(tmp_path / "shadow_snapshots"),
     )
@@ -238,6 +241,7 @@ def test_from_env_accepts_numeric_truthy_flags(
     assert config.min_new_shadow_rows_to_trigger == 125
     assert config.shadow_max_raw_entries is None
     assert config.shadow_snapshot_tmpdir == (tmp_path / "shadow_snapshots").resolve()
+    assert config.enable_shadow_outcome_sol_regime_features is True
 
 
 def test_from_env_uses_deploy_trigger_min_delta_alias(
@@ -430,6 +434,45 @@ def test_evaluate_candidate_accepts_improvement(tmp_path: Path):
 
     assert result["ok"] is True
     assert result["issues"] == []
+
+
+def test_evaluate_candidate_blocks_shadow_outcome_sol_regime_research_only(
+    tmp_path: Path,
+):
+    config = replace(
+        _make_config(tmp_path),
+        enable_shadow_outcome_sol_regime_features=True,
+    )
+    manager = PredictiveTrainerManager(config)
+    active = {
+        "training_rows": 100,
+        "shadow_rows": 90,
+        "positive_rows": 60,
+        "negative_rows": 40,
+        "calibration_global_mae_sol": 0.8,
+        "p_positive_after_cost_brier": 0.2,
+    }
+    candidate_model = {
+        "calibration": {
+            "global_mae_sol": 0.6,
+            "tradeability_head_brier": {"p_positive_after_cost": 0.18},
+        }
+    }
+    candidate_attestation = {
+        "training": {"rows": 120, "shadow_rows": 110},
+        "validation": {"positive_rows": 78, "negative_rows": 42},
+    }
+
+    result = manager._evaluate_candidate(
+        active=active,
+        candidate_model=candidate_model,
+        candidate_attestation=candidate_attestation,
+    )
+
+    assert result["ok"] is False
+    assert result["primary_issue"] == "shadow_outcome_sol_regime_features_research_only"
+    assert result["shadow_outcome_sol_regime_features_research_only"] is True
+    assert result["runtime_feature_parity_required_before_promotion"] is True
 
 
 def test_evaluate_candidate_rejects_beyond_additive_tolerance(tmp_path: Path):
@@ -3227,6 +3270,82 @@ def test_run_cycle_sync_uses_runtime_shadow_index_for_train_command(
 
     manifest = manager._read_manifest("run-runtime-source")
     assert manifest["status"] == "failed"
+
+
+def test_run_cycle_sync_can_enable_shadow_outcome_sol_regime_features(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config = replace(
+        _make_config(tmp_path),
+        enable_shadow_outcome_sol_regime_features=True,
+    )
+    manager = PredictiveTrainerManager(config)
+    manager.config.training_path.write_text(
+        json.dumps(
+            {
+                "training": {
+                    "rows": 10,
+                    "shadow_rows": 10,
+                    "executed_rows": 1,
+                    "version": "old",
+                },
+                "validation": {
+                    "positive_rows": 6,
+                    "negative_rows": 4,
+                    "trained_at": "2026-04-07T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manager.config.model_path.write_text("{}", encoding="utf-8")
+    manager.config.calibration_path.write_text(
+        json.dumps({"rows": 1}), encoding="utf-8"
+    )
+    _write_shadow_sqlite_count(manager.config.shadow_sqlite_path, 220)
+    manager._shadow_index_stats_cache = manager._refresh_shadow_index_stats_cache_sync()
+
+    def _fake_logged_subprocess(*, cmd, cwd, stdout_path, stderr_path, timeout=None):
+        stdout_path.parent.mkdir(parents=True, exist_ok=True)
+        stdout_path.write_text("ok\n", encoding="utf-8")
+        stderr_path.write_text("", encoding="utf-8")
+        script_arg = cmd[2] if len(cmd) > 2 and cmd[1] == "-u" else cmd[1]
+        script_name = Path(script_arg).name
+        if script_name == "build_mc_dataset.py":
+            dataset_dir = stdout_path.parent.parent / "dataset"
+            dataset_dir.mkdir(parents=True, exist_ok=True)
+            (dataset_dir / "dataset_latest.jsonl").write_text(
+                '{"row":1}\n', encoding="utf-8"
+            )
+            (dataset_dir / "dataset_latest_summary.json").write_text(
+                json.dumps(
+                    {
+                        "rows": 20,
+                        "ok": True,
+                        "quality_gates": {},
+                        "summary": str(dataset_dir / "dataset_latest_summary.json"),
+                        "unknown_sleeve_ratio": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return 0, '{"ok": true}', ""
+        if script_name == "train_predictive_entry_model.py":
+            assert "--enable-shadow-outcome-sol-regime-features" in cmd
+            return 7, "", '{"error":"stop after train command assertion"}'
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(manager, "_run_logged_subprocess", _fake_logged_subprocess)
+
+    manager._run_cycle_sync(
+        run_id="run-sol-regime-features", requested_by="manual", auto_promote=None
+    )
+
+    manifest = manager._read_manifest("run-sol-regime-features")
+    assert manifest["status"] == "failed"
+    assert (
+        manifest["config"]["enable_shadow_outcome_sol_regime_features"] is True
+    )
 
 
 @pytest.mark.asyncio
