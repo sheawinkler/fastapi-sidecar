@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import errno
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -87,6 +88,18 @@ def _promotion_additive_tolerance(
     active_value: float, *, absolute_floor: float, relative_fraction: float
 ) -> float:
     return max(float(absolute_floor), abs(float(active_value)) * float(relative_fraction))
+
+
+def _promotion_metric_meaningfully_improved(
+    candidate_value: float, active_value: float
+) -> bool:
+    # Ignore serialization and accumulation-order noise, not statistical gains.
+    return candidate_value < active_value and not math.isclose(
+        candidate_value,
+        active_value,
+        rel_tol=1e-12,
+        abs_tol=1e-15,
+    )
 
 
 def _parse_shadow_max_raw_entries(value: Any) -> int | None:
@@ -3848,12 +3861,12 @@ class PredictiveTrainerManager:
         candidate_mae_improved = (
             candidate_mae is not None
             and active_mae is not None
-            and candidate_mae < active_mae
+            and _promotion_metric_meaningfully_improved(candidate_mae, active_mae)
         )
         candidate_brier_improved = (
             candidate_brier is not None
             and active_brier is not None
-            and candidate_brier < active_brier
+            and _promotion_metric_meaningfully_improved(candidate_brier, active_brier)
         )
         same_corpus_advanced = row_count_gates_comparable and (
             (
