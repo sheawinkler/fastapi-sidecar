@@ -857,6 +857,56 @@ def test_evaluate_candidate_keeps_same_corpus_row_gate_without_quality_gain(
     ]
 
 
+def test_evaluate_candidate_ignores_roundoff_only_quality_gain(
+    tmp_path: Path,
+):
+    manager = PredictiveTrainerManager(_make_config(tmp_path))
+    active = {
+        "training_rows": 550,
+        "shadow_rows": 12,
+        "positive_rows": 170,
+        "negative_rows": 380,
+        "calibration_global_mae_sol": 0.004723806778869837,
+        "p_positive_after_cost_brier": 0.12494738877842083,
+        "shadow_corpus_instance_id": "runtime_analytics:/tmp/runtime.sqlite",
+        "raw_shadow_entry_count": 1_000_000,
+        "shadow_corpus_last_seq": 1_000_000,
+    }
+    candidate_model = {
+        "calibration": {
+            "global_mae_sol": 0.004723806778869837,
+            "tradeability_head_brier": {
+                "p_positive_after_cost": 0.12494738877842078
+            },
+        }
+    }
+    candidate_attestation = {
+        "training": {
+            "rows": 550,
+            "shadow_rows": 12,
+            "shadow_corpus_instance_id": "runtime_analytics:/tmp/runtime.sqlite",
+            "raw_shadow_entry_count": 1_100_000,
+            "shadow_corpus_last_seq": 1_100_000,
+        },
+        "validation": {"positive_rows": 170, "negative_rows": 380},
+    }
+
+    result = manager._evaluate_candidate(
+        active=active,
+        candidate_model=candidate_model,
+        candidate_attestation=candidate_attestation,
+    )
+
+    assert result["ok"] is False
+    assert result["same_corpus_advanced"] is True
+    assert result["row_count_gate_waived_issues"] == []
+    assert result["row_count_gate_waiver_reason"] is None
+    assert result["issues"] == [
+        "training_rows_not_improved",
+        "shadow_rows_not_improved",
+    ]
+
+
 def test_evaluate_candidate_waives_bounded_representative_live_row_gate(
     tmp_path: Path,
 ):
