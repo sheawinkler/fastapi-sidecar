@@ -1468,11 +1468,11 @@ def test_runtime_analytics_v1_identity_excludes_noncanonical_rows(tmp_path: Path
 
     assert stats["shadow_index_probe_state"] == "available"
     assert stats["shadow_index_count_error"] is None
-    assert stats["current_shadow_entry_count"] == 3
+    assert stats["current_shadow_entry_count"] == 1
     assert stats["shadow_corpus_created_at"] == "1970-01-01T00:00:01Z"
-    assert stats["shadow_index_last_seq"] == 1002
-    assert stats["shadow_corpus_last_seq"] == 1002
-    assert stats["shadow_index_last_write_at"] == "1970-01-01T00:00:01.002000Z"
+    assert stats["shadow_index_last_seq"] == 1000
+    assert stats["shadow_corpus_last_seq"] == 1000
+    assert stats["shadow_index_last_write_at"] == "1970-01-01T00:00:01Z"
 
 
 def test_runtime_analytics_alpha_rows_do_not_advance_incremental_sequence(
@@ -1522,7 +1522,7 @@ def test_runtime_analytics_alpha_rows_do_not_advance_incremental_sequence(
     assert after_canonical["shadow_index_last_seq"] == 2000
 
 
-def test_runtime_analytics_invalidates_pre_selector_cache_and_manifest(
+def test_runtime_analytics_invalidates_prior_selector_cache_and_manifest(
     tmp_path: Path,
 ):
     runtime_db = tmp_path / "runtime_analytics.sqlite"
@@ -1531,14 +1531,17 @@ def test_runtime_analytics_invalidates_pre_selector_cache_and_manifest(
         shadow_source="runtime_analytics",
         runtime_analytics_db_path=runtime_db,
     )
-    old_instance_id = f"runtime_analytics:{runtime_db}"
+    old_instance_id = (
+        f"runtime_analytics:{runtime_db}#selector="
+        f"{SHADOW_CORPUS_FAMILY_ID}:runtime_sql_selector:v1"
+    )
     _write_runtime_shadow_rows(runtime_db, 3)
     _write_completed_manifest(
         config,
         run_id="run-pre-selector",
-        raw_shadow_entry_count=2,
+        raw_shadow_entry_count=1,
         shadow_corpus_instance_id=old_instance_id,
-        shadow_corpus_last_seq=1001,
+        shadow_corpus_last_seq=1000,
     )
 
     manager = PredictiveTrainerManager(config)
@@ -1551,6 +1554,7 @@ def test_runtime_analytics_invalidates_pre_selector_cache_and_manifest(
     assert predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT in str(
         stats["shadow_corpus_instance_id"]
     )
+    assert predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION == "v2"
     assert stats["shadow_corpus_instance_id"] != old_instance_id
     assert default_state["last_trigger_reason"] == "bootstrap_current_shadow_index"
     assert default_state["last_trigger_shadow_entry_count"] == 3
@@ -1628,9 +1632,9 @@ def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Pa
     instance_id = str(stats["shadow_corpus_instance_id"])
     _write_active_training_artifact(
         config,
-        raw_shadow_entry_count=2,
+        raw_shadow_entry_count=1,
         corpus_instance_id=instance_id,
-        corpus_last_seq=1001,
+        corpus_last_seq=1000,
     )
     manager._write_scheduler_state(
         {
@@ -1638,7 +1642,7 @@ def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Pa
             "last_requested_by": "scheduler_row_threshold",
             "last_run_started_at": predictive_trainer._utc_iso(),
             "last_trigger_reason": "scheduler_row_threshold",
-            "last_trigger_shadow_entry_count": 2,
+            "last_trigger_shadow_entry_count": 1,
             "shadow_index_source": "runtime_analytics",
             "shadow_corpus_instance_id": instance_id,
         }
@@ -1647,13 +1651,13 @@ def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Pa
     trigger = manager._scheduler_trigger_payload()
     freshness = manager._freshness_payload()
 
-    assert trigger["current_shadow_entry_count"] == 2
-    assert trigger["shadow_index_last_seq"] == 1001
+    assert trigger["current_shadow_entry_count"] == 1
+    assert trigger["shadow_index_last_seq"] == 1000
     assert trigger["new_shadow_rows_since_trigger"] == 0
     assert trigger["shadow_row_lag_vs_active_model"] == 0
     assert trigger["should_start"] is False
     assert trigger["reason"] == "active_model_superset_same_family"
-    assert freshness["current_shadow_entry_count"] == 2
+    assert freshness["current_shadow_entry_count"] == 1
     assert freshness["shadow_row_lag_vs_active_model"] == 0
     assert freshness["model_freshness_state"] == "current"
 
