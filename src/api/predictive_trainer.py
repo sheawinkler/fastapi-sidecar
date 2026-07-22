@@ -37,7 +37,7 @@ RUNTIME_ANALYTICS_PREDICTIVE_FIREHOSE_FILE_PREFIX = (
 RUNTIME_ANALYTICS_FILE_NAME_TIMESTAMP_INDEX = "telemetry_queue_file_name_timestamp_idx"
 RUNTIME_ANALYTICS_KIND_TIMESTAMP_INDEX = "telemetry_queue_kind_timestamp_idx"
 # Bump when the canonical SQL identity changes to invalidate persisted lineage.
-RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION = "v1"
+RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION = "v2"
 RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT = (
     f"{SHADOW_CORPUS_FAMILY_ID}:runtime_sql_selector:"
     f"{RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION}"
@@ -55,16 +55,10 @@ RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PREDICATE = """
         ),
         ''
     ) NOT GLOB ?
-    AND (
-        json_extract(
-            CASE WHEN json_valid(payload_json) THEN payload_json END,
-            '$.payload.metadata.shadow_corpus_family_id'
-        ) IS NULL
-        OR json_extract(
-            CASE WHEN json_valid(payload_json) THEN payload_json END,
-            '$.payload.metadata.shadow_corpus_family_id'
-        ) = ?
-    )
+    AND json_extract(
+        CASE WHEN json_valid(payload_json) THEN payload_json END,
+        '$.payload.metadata.shadow_corpus_family_id'
+    ) = ?
     AND json_extract(
         CASE WHEN json_valid(payload_json) THEN payload_json END,
         '$.payload.metadata.alpha_autoresearch_v2_physical_outcome'
