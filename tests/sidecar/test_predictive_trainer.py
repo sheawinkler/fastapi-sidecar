@@ -22,6 +22,33 @@ from src.api.predictive_trainer import (
 SHADOW_CORPUS_FAMILY_ID = "predictive_candidate_firehose:raw_shadow:v1"
 
 
+def _runtime_shadow_payload(
+    index: int,
+    *,
+    agent_id: str = "predictive_candidate_firehose",
+    decision_id: str | None = None,
+    metadata: dict[str, object] | None = None,
+    include_metadata: bool = True,
+    selection_reason: str | None = None,
+    source: str | None = None,
+) -> dict[str, object]:
+    inner: dict[str, object] = {
+        "agent_id": agent_id,
+        "decision_id": decision_id or f"predictive_candidate_firehose:test:{index}",
+    }
+    if include_metadata:
+        inner["metadata"] = (
+            metadata
+            if metadata is not None
+            else {"shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID}
+        )
+    if selection_reason is not None:
+        inner["selection_reason"] = selection_reason
+    if source is not None:
+        inner["source"] = source
+    return {"payload": inner}
+
+
 def _write_shadow_sqlite_count(
     sqlite_path: Path,
     count: int,
@@ -66,8 +93,14 @@ def _write_shadow_sqlite_count(
 
 
 def _write_runtime_shadow_rows(
-    db_path: Path, count: int, *, start_ms: int = 1_000
+    db_path: Path,
+    count: int,
+    *,
+    start_ms: int = 1_000,
+    payloads: list[dict[str, object] | str] | None = None,
 ) -> None:
+    if payloads is not None and len(payloads) != count:
+        raise ValueError("payload count must match row count")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.execute("""
@@ -87,21 +120,51 @@ def _write_runtime_shadow_rows(
         ON telemetry_queue(kind, timestamp_ms DESC)
         """)
     conn.execute("DELETE FROM telemetry_queue")
-    rows = [
-        (
-            "memmcp_runtime_blob:arena",
-            f"arena__outcomes__predictive_candidate_firehose_{idx}.json",
-            start_ms + idx,
-            "{}",
+    rows = []
+    for idx in range(count):
+        payload = (
+            payloads[idx] if payloads is not None else _runtime_shadow_payload(idx)
         )
-        for idx in range(count)
-    ]
+        payload_json = payload if isinstance(payload, str) else json.dumps(payload)
+        rows.append(
+            (
+                "memmcp_runtime_blob:arena",
+                f"arena__outcomes__predictive_candidate_firehose_{idx}.json",
+                start_ms + idx,
+                payload_json,
+            )
+        )
     conn.executemany(
         """
         INSERT INTO telemetry_queue (kind, file_name, timestamp_ms, payload_json)
         VALUES (?, ?, ?, ?)
         """,
         rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def _append_runtime_shadow_row(
+    db_path: Path,
+    *,
+    index: int,
+    timestamp_ms: int,
+    payload: dict[str, object] | str,
+) -> None:
+    payload_json = payload if isinstance(payload, str) else json.dumps(payload)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        INSERT INTO telemetry_queue (kind, file_name, timestamp_ms, payload_json)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            "memmcp_runtime_blob:arena",
+            f"arena__outcomes__predictive_candidate_firehose_{index}.json",
+            timestamp_ms,
+            payload_json,
+        ),
     )
     conn.commit()
     conn.close()
@@ -115,6 +178,7 @@ def _write_active_training_artifact(
     rows: int | None = None,
     corpus_instance_id: str = "corpus-a",
     corpus_family_id: str = SHADOW_CORPUS_FAMILY_ID,
+    corpus_last_seq: int | None = None,
 ) -> None:
     config.training_path.write_text(
         json.dumps(
@@ -130,7 +194,11 @@ def _write_active_training_artifact(
                     "shadow_corpus_instance_id": corpus_instance_id,
                     "shadow_corpus_family_id": corpus_family_id,
                     "shadow_corpus_entry_count": raw_shadow_entry_count,
-                    "shadow_corpus_last_seq": raw_shadow_entry_count,
+                    "shadow_corpus_last_seq": (
+                        raw_shadow_entry_count
+                        if corpus_last_seq is None
+                        else corpus_last_seq
+                    ),
                     "shadow_corpus_durability_state": "durable_local_only",
                 },
                 "validation": {
@@ -1352,6 +1420,244 @@ def test_scheduler_trigger_uses_runtime_analytics_shadow_source(tmp_path: Path):
     assert trigger["row_threshold_reached"] is True
 
 
+def test_runtime_analytics_v1_identity_excludes_noncanonical_rows(tmp_path: Path):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    payloads = [
+        _runtime_shadow_payload(0),
+        _runtime_shadow_payload(1, include_metadata=False),
+        _runtime_shadow_payload(
+            2,
+            metadata={
+                "shadow_corpus_family_id": None,
+                "alpha_autoresearch_v2_physical_outcome": None,
+            },
+        ),
+        _runtime_shadow_payload(
+            3,
+            decision_id="predictive_candidate_firehose_alpha_v2:historical-3",
+        ),
+        _runtime_shadow_payload(
+            4,
+            metadata={
+                "shadow_corpus_family_id": "predictive_candidate_firehose:raw_shadow:v2"
+            },
+        ),
+        _runtime_shadow_payload(
+            5,
+            metadata={
+                "shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID,
+                "alpha_autoresearch_v2_physical_outcome": {"proof": "dedicated"},
+            },
+        ),
+        "{not-valid-json",
+        _runtime_shadow_payload(
+            7,
+            agent_id="alpha_v2_physical_research",
+            metadata={
+                "shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID,
+                "selection_reason": "predictive_candidate_firehose",
+                "source": "predictive_candidate_firehose",
+            },
+            selection_reason="predictive_candidate_firehose",
+            source="predictive_candidate_firehose",
+        ),
+    ]
+    _write_runtime_shadow_rows(runtime_db, len(payloads), payloads=payloads)
+
+    stats = predictive_trainer._read_runtime_shadow_stats(runtime_db)
+
+    assert stats["shadow_index_probe_state"] == "available"
+    assert stats["shadow_index_count_error"] is None
+    assert stats["current_shadow_entry_count"] == 3
+    assert stats["shadow_corpus_created_at"] == "1970-01-01T00:00:01Z"
+    assert stats["shadow_index_last_seq"] == 1002
+    assert stats["shadow_corpus_last_seq"] == 1002
+    assert stats["shadow_index_last_write_at"] == "1970-01-01T00:00:01.002000Z"
+
+
+def test_runtime_analytics_alpha_rows_do_not_advance_incremental_sequence(
+    tmp_path: Path,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    _write_runtime_shadow_rows(runtime_db, 3)
+    initial = predictive_trainer._read_runtime_shadow_stats(runtime_db)
+    _append_runtime_shadow_row(
+        runtime_db,
+        index=10,
+        timestamp_ms=3000,
+        payload=_runtime_shadow_payload(
+            10,
+            agent_id="alpha_v2_physical_research",
+            metadata={
+                "shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID,
+                "selection_reason": "predictive_candidate_firehose",
+                "source": "predictive_candidate_firehose",
+            },
+            selection_reason="predictive_candidate_firehose",
+            source="predictive_candidate_firehose",
+        ),
+    )
+
+    after_alpha = predictive_trainer._read_runtime_shadow_stats(runtime_db, initial)
+
+    assert after_alpha["shadow_index_incremental"] is True
+    assert after_alpha["shadow_index_incremental_delta_count"] == 0
+    assert after_alpha["current_shadow_entry_count"] == 3
+    assert after_alpha["shadow_index_last_seq"] == 1002
+
+    _append_runtime_shadow_row(
+        runtime_db,
+        index=11,
+        timestamp_ms=2000,
+        payload=_runtime_shadow_payload(11),
+    )
+    after_canonical = predictive_trainer._read_runtime_shadow_stats(
+        runtime_db, after_alpha
+    )
+
+    assert after_canonical["shadow_index_incremental"] is True
+    assert after_canonical["shadow_index_incremental_base_count"] == 3
+    assert after_canonical["shadow_index_incremental_delta_count"] == 1
+    assert after_canonical["current_shadow_entry_count"] == 4
+    assert after_canonical["shadow_index_last_seq"] == 2000
+
+
+def test_runtime_analytics_invalidates_pre_selector_cache_and_manifest(
+    tmp_path: Path,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+    )
+    old_instance_id = f"runtime_analytics:{runtime_db}"
+    _write_runtime_shadow_rows(runtime_db, 3)
+    _write_completed_manifest(
+        config,
+        run_id="run-pre-selector",
+        raw_shadow_entry_count=2,
+        shadow_corpus_instance_id=old_instance_id,
+        shadow_corpus_last_seq=1001,
+    )
+
+    manager = PredictiveTrainerManager(config)
+    stats = manager._shadow_index_stats_cache
+    default_state = manager._default_scheduler_state()
+
+    assert stats["shadow_corpus_instance_id"] == (
+        predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+    )
+    assert predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT in str(
+        stats["shadow_corpus_instance_id"]
+    )
+    assert stats["shadow_corpus_instance_id"] != old_instance_id
+    assert default_state["last_trigger_reason"] == "bootstrap_current_shadow_index"
+    assert default_state["last_trigger_shadow_entry_count"] == 3
+    assert manager._latest_completed_shadow_baseline(stats) == (None, None)
+
+    runtime_stat = runtime_db.stat()
+    config.scheduler_state_path.parent.mkdir(parents=True, exist_ok=True)
+    config.scheduler_state_path.write_text(
+        json.dumps(
+            {
+                "current_shadow_entry_count": 99,
+                "shadow_corpus_created_at": "1970-01-01T00:00:01Z",
+                "shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID,
+                "shadow_corpus_instance_id": old_instance_id,
+                "shadow_corpus_last_seq": 9000,
+                "shadow_index_count_refreshed_at": predictive_trainer._utc_iso(),
+                "shadow_index_last_seq": 9000,
+                "shadow_index_mtime_ns": runtime_stat.st_mtime_ns,
+                "shadow_index_probe_state": "available",
+                "shadow_index_size_bytes": runtime_stat.st_size,
+                "shadow_index_source": "runtime_analytics",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reloaded = PredictiveTrainerManager(config)._shadow_index_stats_cache
+
+    assert reloaded["shadow_index_incremental"] is False
+    assert reloaded["current_shadow_entry_count"] == 3
+    assert reloaded["shadow_index_last_seq"] == 1002
+    assert reloaded["shadow_corpus_instance_id"] == (
+        predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+    )
+
+
+def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Path):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        min_new_shadow_rows_to_trigger=1,
+    )
+    payloads = [
+        _runtime_shadow_payload(0),
+        _runtime_shadow_payload(1, include_metadata=False),
+        _runtime_shadow_payload(
+            2,
+            agent_id="alpha_v2_physical_research",
+            selection_reason="predictive_candidate_firehose",
+            source="predictive_candidate_firehose",
+        ),
+        _runtime_shadow_payload(
+            3,
+            decision_id="predictive_candidate_firehose_alpha_v2:historical-3",
+        ),
+        _runtime_shadow_payload(
+            4,
+            metadata={
+                "shadow_corpus_family_id": "predictive_candidate_firehose:raw_shadow:v2"
+            },
+        ),
+        _runtime_shadow_payload(
+            5,
+            metadata={
+                "shadow_corpus_family_id": SHADOW_CORPUS_FAMILY_ID,
+                "alpha_autoresearch_v2_physical_outcome": True,
+            },
+        ),
+    ]
+    _write_runtime_shadow_rows(runtime_db, len(payloads), payloads=payloads)
+    manager = PredictiveTrainerManager(config)
+    stats = manager._refresh_shadow_index_stats_cache_sync()
+    instance_id = str(stats["shadow_corpus_instance_id"])
+    _write_active_training_artifact(
+        config,
+        raw_shadow_entry_count=2,
+        corpus_instance_id=instance_id,
+        corpus_last_seq=1001,
+    )
+    manager._write_scheduler_state(
+        {
+            "last_run_id": None,
+            "last_requested_by": "scheduler_row_threshold",
+            "last_run_started_at": predictive_trainer._utc_iso(),
+            "last_trigger_reason": "scheduler_row_threshold",
+            "last_trigger_shadow_entry_count": 2,
+            "shadow_index_source": "runtime_analytics",
+            "shadow_corpus_instance_id": instance_id,
+        }
+    )
+
+    trigger = manager._scheduler_trigger_payload()
+    freshness = manager._freshness_payload()
+
+    assert trigger["current_shadow_entry_count"] == 2
+    assert trigger["shadow_index_last_seq"] == 1001
+    assert trigger["new_shadow_rows_since_trigger"] == 0
+    assert trigger["shadow_row_lag_vs_active_model"] == 0
+    assert trigger["should_start"] is False
+    assert trigger["reason"] == "active_model_superset_same_family"
+    assert freshness["current_shadow_entry_count"] == 2
+    assert freshness["shadow_row_lag_vs_active_model"] == 0
+    assert freshness["model_freshness_state"] == "current"
+
+
 def test_runtime_analytics_shadow_stats_refresh_uses_cached_increment(
     tmp_path: Path,
 ):
@@ -1361,7 +1667,9 @@ def test_runtime_analytics_shadow_stats_refresh_uses_cached_increment(
         shadow_source="runtime_analytics",
         runtime_analytics_db_path=runtime_db,
     )
-    runtime_instance_id = f"runtime_analytics:{runtime_db}"
+    runtime_instance_id = predictive_trainer._runtime_shadow_corpus_instance_id(
+        runtime_db
+    )
     config.scheduler_state_path.parent.mkdir(parents=True, exist_ok=True)
     config.scheduler_state_path.write_text(
         json.dumps(
@@ -1435,7 +1743,9 @@ def test_runtime_analytics_scheduler_baseline_ignores_legacy_counts(tmp_path: Pa
         runtime_analytics_db_path=runtime_db,
         min_new_shadow_rows_to_trigger=10,
     )
-    runtime_instance_id = f"runtime_analytics:{runtime_db}"
+    runtime_instance_id = predictive_trainer._runtime_shadow_corpus_instance_id(
+        runtime_db
+    )
     _write_runtime_shadow_rows(runtime_db, 60)
     _write_active_training_artifact(
         config,

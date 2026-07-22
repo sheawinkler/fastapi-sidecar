@@ -36,6 +36,45 @@ RUNTIME_ANALYTICS_PREDICTIVE_FIREHOSE_FILE_PREFIX = (
 )
 RUNTIME_ANALYTICS_FILE_NAME_TIMESTAMP_INDEX = "telemetry_queue_file_name_timestamp_idx"
 RUNTIME_ANALYTICS_KIND_TIMESTAMP_INDEX = "telemetry_queue_kind_timestamp_idx"
+# Bump when the canonical SQL identity changes to invalidate persisted lineage.
+RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION = "v1"
+RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT = (
+    f"{SHADOW_CORPUS_FAMILY_ID}:runtime_sql_selector:"
+    f"{RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION}"
+)
+RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PREDICATE = """
+    json_valid(payload_json)
+    AND json_extract(
+        CASE WHEN json_valid(payload_json) THEN payload_json END,
+        '$.payload.agent_id'
+    ) = ?
+    AND COALESCE(
+        json_extract(
+            CASE WHEN json_valid(payload_json) THEN payload_json END,
+            '$.payload.decision_id'
+        ),
+        ''
+    ) NOT GLOB ?
+    AND (
+        json_extract(
+            CASE WHEN json_valid(payload_json) THEN payload_json END,
+            '$.payload.metadata.shadow_corpus_family_id'
+        ) IS NULL
+        OR json_extract(
+            CASE WHEN json_valid(payload_json) THEN payload_json END,
+            '$.payload.metadata.shadow_corpus_family_id'
+        ) = ?
+    )
+    AND json_extract(
+        CASE WHEN json_valid(payload_json) THEN payload_json END,
+        '$.payload.metadata.alpha_autoresearch_v2_physical_outcome'
+    ) IS NULL
+"""
+RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PARAMS = (
+    "predictive_candidate_firehose",
+    "predictive_candidate_firehose_alpha_v2:*",
+    SHADOW_CORPUS_FAMILY_ID,
+)
 
 
 class PromotionGateBlockedError(RuntimeError):
@@ -164,6 +203,13 @@ def _resolved_shadow_corpus_family_id(
     if has_shadow_history:
         return SHADOW_CORPUS_FAMILY_ID
     return None
+
+
+def _runtime_shadow_corpus_instance_id(path: Path) -> str:
+    return (
+        f"runtime_analytics:{path}#selector="
+        f"{RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT}"
+    )
 
 
 def _shadow_corpus_covers_current(
@@ -389,7 +435,7 @@ def _read_runtime_shadow_stats(
     payload = _default_shadow_index_stats_cache()
     payload["shadow_index_count_cached"] = False
     payload["shadow_index_source"] = "runtime_analytics"
-    corpus_instance_id = f"runtime_analytics:{path}"
+    corpus_instance_id = _runtime_shadow_corpus_instance_id(path)
     payload["shadow_corpus_instance_id"] = corpus_instance_id
     payload["shadow_corpus_family_id"] = SHADOW_CORPUS_FAMILY_ID
     if not path.exists():
@@ -451,11 +497,13 @@ def _read_runtime_shadow_stats(
                 SELECT COUNT(*), MIN(timestamp_ms), MAX(timestamp_ms)
                 FROM telemetry_queue INDEXED BY {RUNTIME_ANALYTICS_KIND_TIMESTAMP_INDEX}
                 WHERE kind = ? AND timestamp_ms > ? AND file_name GLOB ?
+                    AND {RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PREDICATE}
                 """,
                 (
                     RUNTIME_ANALYTICS_ARENA_KIND,
                     cached_last_seq,
                     f"{RUNTIME_ANALYTICS_PREDICTIVE_FIREHOSE_FILE_PREFIX}*",
+                    *RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PARAMS,
                 ),
             ).fetchone()
             delta_count = _safe_int((row or [0])[0], 0)
@@ -480,10 +528,12 @@ def _read_runtime_shadow_stats(
                 SELECT COUNT(*), MIN(timestamp_ms), MAX(timestamp_ms)
                 FROM telemetry_queue{index_hint}
                 WHERE file_name GLOB ? AND kind = ?
+                    AND {RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PREDICATE}
                 """,
                 (
                     f"{RUNTIME_ANALYTICS_PREDICTIVE_FIREHOSE_FILE_PREFIX}*",
                     RUNTIME_ANALYTICS_ARENA_KIND,
+                    *RUNTIME_ANALYTICS_PREDICTIVE_V1_IDENTITY_PARAMS,
                 ),
             ).fetchone()
             entry_count = _safe_int((row or [0])[0], 0)
@@ -1116,6 +1166,30 @@ class PredictiveTrainerManager:
             return self.config.runtime_analytics_db_path or DEFAULT_RUNTIME_ANALYTICS_DB
         return self.config.shadow_sqlite_path
 
+    def _shadow_corpus_identity_matches(
+        self,
+        candidate: dict[str, Any] | None,
+        shadow_stats: dict[str, Any],
+    ) -> bool:
+        if (
+            str(shadow_stats.get("shadow_index_source") or "").strip()
+            != "runtime_analytics"
+        ):
+            return True
+        candidate_payload = candidate if isinstance(candidate, dict) else {}
+        candidate_model = candidate_payload.get("candidate_model")
+        if not isinstance(candidate_model, dict):
+            candidate_model = {}
+        current_instance = str(
+            shadow_stats.get("shadow_corpus_instance_id") or ""
+        ).strip()
+        candidate_instance = str(
+            candidate_payload.get("shadow_corpus_instance_id")
+            or candidate_model.get("shadow_corpus_instance_id")
+            or ""
+        ).strip()
+        return bool(current_instance and candidate_instance == current_instance)
+
     def _read_shadow_stats_sync(self) -> dict[str, Any]:
         if self._shadow_stats_source() == "runtime_analytics":
             return _read_runtime_shadow_stats(
@@ -1471,6 +1545,12 @@ class PredictiveTrainerManager:
                     != self._shadow_index_payload_source()
                 ):
                     return self._read_shadow_stats_sync()
+                if self._shadow_index_payload_source() == "runtime_analytics" and str(
+                    cached.get("shadow_corpus_instance_id") or ""
+                ).strip() != _runtime_shadow_corpus_instance_id(
+                    self._shadow_stats_path()
+                ):
+                    return self._read_shadow_stats_sync()
                 if (
                     cached["shadow_index_count_refreshed_at"] is not None
                     or cached["current_shadow_entry_count"] > 0
@@ -1499,6 +1579,10 @@ class PredictiveTrainerManager:
             str(payload.get("shadow_index_source") or "")
             != self._shadow_index_payload_source()
         ):
+            return True
+        if self._shadow_index_payload_source() == "runtime_analytics" and str(
+            payload.get("shadow_corpus_instance_id") or ""
+        ).strip() != _runtime_shadow_corpus_instance_id(self._shadow_stats_path()):
             return True
         probe_state = (
             str(payload.get("shadow_index_probe_state") or "").strip() or "unavailable"
@@ -2803,7 +2887,9 @@ class PredictiveTrainerManager:
             shadow_stats.get("current_shadow_entry_count"), 0
         )
         latest_manifest = self._latest_manifest_summary()
-        if latest_manifest:
+        if latest_manifest and self._shadow_corpus_identity_matches(
+            latest_manifest, shadow_stats
+        ):
             return {
                 "last_run_id": latest_manifest.get("run_id"),
                 "last_requested_by": latest_manifest.get("requested_by"),
@@ -2849,6 +2935,8 @@ class PredictiveTrainerManager:
     ) -> tuple[int | None, str | None]:
         latest_manifest = self._latest_manifest_summary(status="completed") or {}
         if str(latest_manifest.get("status") or "").strip().lower() != "completed":
+            return None, None
+        if not self._shadow_corpus_identity_matches(latest_manifest, shadow_stats):
             return None, None
         latest_candidate = dict(latest_manifest.get("candidate_model") or {})
         latest_count = _safe_int(
@@ -2913,18 +3001,12 @@ class PredictiveTrainerManager:
         )
         current_source = str(shadow_stats.get("shadow_index_source") or "").strip()
         state_source = str(state.get("shadow_index_source") or "").strip()
-        current_instance = str(
-            shadow_stats.get("shadow_corpus_instance_id") or ""
-        ).strip()
-        state_instance = str(state.get("shadow_corpus_instance_id") or "").strip()
         source_mismatch = bool(
             current_source and state_source and current_source != state_source
         )
         runtime_identity_mismatch = (
             current_source == "runtime_analytics"
-            and current_instance
-            and state_instance
-            and current_instance != state_instance
+            and not self._shadow_corpus_identity_matches(state, shadow_stats)
         )
         count_exceeds_current = raw_count > current_count and current_count > 0
         if source_mismatch or runtime_identity_mismatch or count_exceeds_current:
@@ -2962,17 +3044,10 @@ class PredictiveTrainerManager:
         compatibility_state = str(
             corpus_state.get("shadow_corpus_compatibility_state") or ""
         ).strip()
-        current_instance_id = str(
-            corpus_state.get("shadow_corpus_instance_id") or ""
-        ).strip()
-        active_instance_id = str(
-            corpus_state.get("active_model_shadow_corpus_instance_id") or ""
-        ).strip()
         runtime_active_identity_mismatch = (
             self._shadow_index_payload_source() == "runtime_analytics"
-            and current_instance_id
-            and active_instance_id
-            and current_instance_id != active_instance_id
+            and active_model_raw_shadow_entry_count > 0
+            and not self._shadow_corpus_identity_matches(active_model, shadow_stats)
         )
         active_model_count_comparable = (
             compatibility_state
@@ -3001,10 +3076,14 @@ class PredictiveTrainerManager:
         shadow_row_lag_vs_active_model = max(
             0, current_shadow_entry_count - active_model_effective_baseline
         )
-        active_model_covers_current_same_family = compatibility_state in {
-            "compatible_same_instance",
-            "compatible_same_family_active_superset",
-        }
+        active_model_covers_current_same_family = (
+            compatibility_state
+            in {
+                "compatible_same_instance",
+                "compatible_same_family_active_superset",
+            }
+            and not runtime_active_identity_mismatch
+        )
         corpus_advanced_beyond_active_model = (
             compatibility_state == "compatible_same_family_current_superset"
         )
@@ -3031,6 +3110,9 @@ class PredictiveTrainerManager:
         )
         last_run_id = str(state.get("last_run_id") or "").strip()
         last_manifest = self._read_manifest_if_exists(last_run_id)
+        last_manifest_identity_matches = self._shadow_corpus_identity_matches(
+            last_manifest, shadow_stats
+        )
         last_manifest_status = (
             str((last_manifest or {}).get("status") or "").strip().lower()
         )
@@ -3040,6 +3122,7 @@ class PredictiveTrainerManager:
         )
         failed_run_retry_due = (
             last_manifest_status in {"failed", "cancelled"}
+            and last_manifest_identity_matches
             and corpus_advanced_beyond_active_model
             and shadow_row_lag_vs_active_model > 0
             and (
@@ -3072,7 +3155,7 @@ class PredictiveTrainerManager:
             else None,
             0,
         )
-        gated_off_run_has_new_rows = (
+        gated_off_run_has_new_rows = last_manifest_identity_matches and (
             current_shadow_entry_count > last_manifest_raw_shadow_entry_count
             or (
                 current_shadow_corpus_last_seq > 0
@@ -3082,7 +3165,8 @@ class PredictiveTrainerManager:
         )
         gated_off_run_new_shadow_rows = (
             max(0, current_shadow_entry_count - last_manifest_raw_shadow_entry_count)
-            if current_shadow_entry_count > 0
+            if last_manifest_identity_matches
+            and current_shadow_entry_count > 0
             and last_manifest_raw_shadow_entry_count > 0
             else 0
         )
@@ -4845,11 +4929,16 @@ class PredictiveTrainerManager:
             active_model_raw_shadow_entry_count=active_model_raw_shadow_entry_count,
             repo_state=repo_state,
         )
-        lag_baseline = (
-            active_model_raw_shadow_entry_count
-            if active_model_raw_shadow_entry_count > 0
-            else active_model_shadow_rows
+        active_model_identity_matches = self._shadow_corpus_identity_matches(
+            active_model, trigger
         )
+        lag_baseline = 0
+        if active_model_identity_matches:
+            lag_baseline = (
+                active_model_raw_shadow_entry_count
+                if active_model_raw_shadow_entry_count > 0
+                else active_model_shadow_rows
+            )
         shadow_row_lag = (
             max(0, current_shadow_entry_count - lag_baseline)
             if shadow_index_probe_state == "available"
@@ -4873,6 +4962,7 @@ class PredictiveTrainerManager:
         )
         latest_completed_run_covers_current_same_family = (
             latest_completed_run_status == "completed"
+            and self._shadow_corpus_identity_matches(latest_manifest, trigger)
             and latest_completed_run_raw_shadow_entry_count > 0
             and current_shadow_entry_count > 0
             and current_shadow_corpus_family_id
@@ -4891,10 +4981,14 @@ class PredictiveTrainerManager:
             model_freshness_state = "shadow_index_unavailable"
         elif _shadow_corpus_hold_required(corpus_state):
             model_freshness_state = "shadow_corpus_integrity_hold"
-        elif compatibility_state in {
-            "compatible_same_instance",
-            "compatible_same_family_active_superset",
-        }:
+        elif (
+            compatibility_state
+            in {
+                "compatible_same_instance",
+                "compatible_same_family_active_superset",
+            }
+            and active_model_identity_matches
+        ):
             model_freshness_state = "current"
         elif (
             latest_completed_run_covers_current_same_family
