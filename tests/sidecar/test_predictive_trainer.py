@@ -1531,6 +1531,9 @@ def test_runtime_analytics_selector_recount_is_deferred_until_async_start(
         _make_config(tmp_path),
         shadow_source="runtime_analytics",
         runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=True,
+        scheduler_config_source="test_enabled",
+        scheduler_disabled_reason=None,
     )
     old_instance_id = (
         f"runtime_analytics:{runtime_db}#selector="
@@ -1609,6 +1612,125 @@ def test_runtime_analytics_selector_recount_is_deferred_until_async_start(
             await manager.shutdown()
 
     asyncio.run(start_and_stop())
+
+
+def test_disabled_scheduler_start_keeps_runtime_stats_cache_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=False,
+        scheduler_config_source="test_disabled",
+        scheduler_disabled_reason="test_fixture_disabled",
+    )
+    _write_runtime_shadow_rows(runtime_db, 3)
+
+    read_calls: list[Path] = []
+    real_reader = predictive_trainer._read_runtime_shadow_stats
+
+    def tracked_reader(path: Path, cached=None):
+        read_calls.append(path)
+        return real_reader(path, cached)
+
+    monkeypatch.setattr(
+        predictive_trainer,
+        "_read_runtime_shadow_stats",
+        tracked_reader,
+    )
+    manager = PredictiveTrainerManager(config)
+
+    async def start_and_stop():
+        await manager.start()
+        try:
+            return manager.health_payload()
+        finally:
+            await manager.shutdown()
+
+    health = asyncio.run(start_and_stop())
+
+    assert read_calls == []
+    assert health["scheduler_enabled"] is False
+    assert health["scheduler_runtime"]["scheduler_task_state"] == "disabled"
+    assert health["scheduler_trigger"]["should_start"] is False
+
+
+@pytest.mark.parametrize(
+    ("cached_source", "cached_instance", "expected_error"),
+    [
+        ("sqlite_stats", None, "shadow_index_source_mismatch"),
+        (
+            "runtime_analytics",
+            "runtime_analytics:/tmp/old.sqlite#selector=legacy",
+            "shadow_corpus_identity_mismatch",
+        ),
+    ],
+)
+def test_disabled_runtime_snapshots_reject_incompatible_cached_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cached_source: str,
+    cached_instance: str | None,
+    expected_error: str,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=False,
+        scheduler_config_source="test_disabled",
+        scheduler_disabled_reason="test_fixture_disabled",
+    )
+    config.scheduler_state_path.parent.mkdir(parents=True, exist_ok=True)
+    config.scheduler_state_path.write_text(
+        json.dumps(
+            {
+                "current_shadow_entry_count": 385605,
+                "shadow_index_source": cached_source,
+                "shadow_corpus_instance_id": cached_instance,
+                "shadow_index_count_refreshed_at": "2026-04-07T00:00:00Z",
+                "shadow_index_probe_state": "available",
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_runtime_shadow_rows(runtime_db, 3)
+
+    read_calls: list[Path] = []
+    real_reader = predictive_trainer._read_runtime_shadow_stats
+
+    def tracked_reader(path: Path, cached=None):
+        read_calls.append(path)
+        return real_reader(path, cached)
+
+    monkeypatch.setattr(
+        predictive_trainer,
+        "_read_runtime_shadow_stats",
+        tracked_reader,
+    )
+    manager = PredictiveTrainerManager(config)
+
+    async def start_and_stop():
+        await manager.start()
+        try:
+            return manager.health_payload()
+        finally:
+            await manager.shutdown()
+
+    health = asyncio.run(start_and_stop())
+
+    assert read_calls == []
+    assert health["current_shadow_entry_count"] == 0
+    assert health["scheduler_trigger"]["shadow_index_source"] == "runtime_analytics"
+    assert health["scheduler_trigger"]["shadow_corpus_instance_id"] == (
+        predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+    )
+    assert health["shadow_index_probe_state"] == "stale_cached"
+    assert health["shadow_index_probe_error"] == expected_error
 
 
 def test_scheduler_startup_coalesces_runtime_recount_across_training_admission(
@@ -1925,6 +2047,9 @@ def test_runtime_analytics_source_ignores_stale_cached_sqlite_count(tmp_path: Pa
         _make_config(tmp_path),
         shadow_source="runtime_analytics",
         runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=True,
+        scheduler_config_source="test_enabled",
+        scheduler_disabled_reason=None,
     )
     config.scheduler_state_path.parent.mkdir(parents=True, exist_ok=True)
     config.scheduler_state_path.write_text(

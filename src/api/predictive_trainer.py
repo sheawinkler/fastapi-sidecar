@@ -1677,6 +1677,38 @@ class PredictiveTrainerManager:
         )
         return payload
 
+    def _shadow_index_cache_only_payload(self) -> dict[str, Any]:
+        cached = self._shadow_index_public_payload()
+        expected_source = self._shadow_index_payload_source()
+        mismatch_reason: str | None = None
+        if str(cached.get("shadow_index_source") or "") != expected_source:
+            mismatch_reason = "shadow_index_source_mismatch"
+
+        expected_instance_id: str | None = None
+        if expected_source == "runtime_analytics":
+            expected_instance_id = _runtime_shadow_corpus_instance_id(
+                self._shadow_stats_path()
+            )
+            if (
+                mismatch_reason is None
+                and str(cached.get("shadow_corpus_instance_id") or "").strip()
+                != expected_instance_id
+            ):
+                mismatch_reason = "shadow_corpus_identity_mismatch"
+
+        if mismatch_reason is None:
+            return cached
+
+        payload = _default_shadow_index_stats_cache()
+        payload["shadow_index_source"] = expected_source
+        payload["shadow_index_probe_state"] = "stale_cached"
+        payload["shadow_index_probe_error"] = mismatch_reason
+        payload["shadow_index_count_error"] = mismatch_reason
+        if expected_instance_id is not None:
+            payload["shadow_corpus_instance_id"] = expected_instance_id
+            payload["shadow_corpus_family_id"] = SHADOW_CORPUS_FAMILY_ID
+        return self._shadow_index_public_payload(payload)
+
     def _ensure_shadow_index_stats_cache_fresh_sync(
         self, *, force: bool = False
     ) -> dict[str, Any]:
@@ -3094,10 +3126,16 @@ class PredictiveTrainerManager:
             return current_count, "current_shadow_source_reset"
         return raw_count, "scheduler_state"
 
-    def _scheduler_trigger_payload(self) -> dict[str, Any]:
+    def _scheduler_trigger_payload(
+        self, *, refresh_shadow_stats: bool = True
+    ) -> dict[str, Any]:
         reconciliation = self._reconcile_run_state()
-        shadow_stats = self._ensure_shadow_index_stats_cache_fresh_sync()
-        state = self._read_scheduler_state()
+        shadow_stats = (
+            self._ensure_shadow_index_stats_cache_fresh_sync()
+            if refresh_shadow_stats
+            else self._shadow_index_cache_only_payload()
+        )
+        state = self._read_scheduler_state(default_shadow_stats=shadow_stats)
         active_model = self._active_artifacts()
         corpus_state = self._shadow_corpus_consistency_payload(
             shadow_stats=shadow_stats,
@@ -4949,7 +4987,9 @@ class PredictiveTrainerManager:
         active_model_raw_shadow_entry_count = _safe_int(
             active_model.get("raw_shadow_entry_count"), 0
         )
-        trigger = self._scheduler_trigger_payload()
+        trigger = self._scheduler_trigger_payload(
+            refresh_shadow_stats=self._refresh_shadow_stats_in_snapshots()
+        )
         current_shadow_entry_count = _safe_int(
             trigger.get("current_shadow_entry_count"), 0
         )
@@ -5114,6 +5154,12 @@ class PredictiveTrainerManager:
             "scheduler_disabled_reason": self.config.scheduler_disabled_reason,
         }
 
+    def _refresh_shadow_stats_in_snapshots(self) -> bool:
+        return (
+            self.config.scheduler_enabled
+            or self._shadow_index_payload_source() != "runtime_analytics"
+        )
+
     def _health_payload_deep_sync(self) -> dict[str, Any]:
         self._reconcile_run_state()
         freshness = self._freshness_payload()
@@ -5154,7 +5200,9 @@ class PredictiveTrainerManager:
             "max_staleness_secs": self.config.max_staleness_secs,
             "pending_restart": freshness.get("pending_restart"),
             "scheduler_runtime": self._scheduler_runtime_payload(),
-            "scheduler_trigger": self._scheduler_trigger_payload(),
+            "scheduler_trigger": self._scheduler_trigger_payload(
+                refresh_shadow_stats=self._refresh_shadow_stats_in_snapshots()
+            ),
             **freshness,
             **self._active_run_health_overlay(compact=False),
         }
@@ -5200,7 +5248,9 @@ class PredictiveTrainerManager:
             "shadow_archive_enabled": self.config.shadow_archive_enabled,
             "stale_running_grace_secs": self.config.stale_running_grace_secs,
             "scheduler_runtime": self._scheduler_runtime_payload(),
-            "scheduler_trigger": self._scheduler_trigger_payload(),
+            "scheduler_trigger": self._scheduler_trigger_payload(
+                refresh_shadow_stats=self._refresh_shadow_stats_in_snapshots()
+            ),
             **freshness,
         }
 
