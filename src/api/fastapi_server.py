@@ -1816,12 +1816,18 @@ async def shutdown_trainer_manager() -> None:
     _shutdown_inference_executor()
 
 
-if __name__ == "__main__":  # pragma: no cover
+def run_server() -> None:
     import uvicorn
 
+    reload_enabled = os.getenv("API_RELOAD", "false").lower() == "true"
+    application = "src.api.fastapi_server:app" if reload_enabled else app
     uvicorn.run(
-        "src.api.fastapi_server:app",
+        application,
         host=os.getenv("API_HOST", "127.0.0.1"),
         port=int(os.getenv("API_PORT", "8288")),
-        reload=os.getenv("API_RELOAD", "false").lower() == "true",
+        reload=reload_enabled,
     )
+
+
+if __name__ == "__main__":  # pragma: no cover
+    run_server()
