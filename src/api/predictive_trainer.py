@@ -1482,6 +1482,23 @@ class PredictiveTrainerManager:
                 self._status_snapshot_state = "error"
 
     def _bootstrap_shadow_index_stats_cache(self) -> dict[str, Any]:
+        """Load persisted stats without touching the potentially huge live corpus.
+
+        Application construction happens before uvicorn binds its socket. Any SQLite
+        recount here turns an import into an availability outage, especially after a
+        selector fingerprint bump invalidates the persisted lineage. Stale cache
+        state is therefore surfaced fail-closed and refreshed by ``start()`` on the
+        trainer executor.
+        """
+
+        def stale_cached(
+            cached: dict[str, Any], reason: str
+        ) -> dict[str, Any]:
+            payload = dict(cached)
+            payload["shadow_index_probe_state"] = "stale_cached"
+            payload["shadow_index_probe_error"] = reason
+            return payload
+
         state_path = self.config.scheduler_state_path
         if state_path.exists():
             try:
@@ -1504,9 +1521,7 @@ class PredictiveTrainerManager:
                         "shadow_index_count_refreshed_at"
                     ),
                     "shadow_index_count_error": payload.get("shadow_index_count_error"),
-                    "shadow_index_count_cached": bool(
-                        payload.get("shadow_index_count_cached", True)
-                    ),
+                    "shadow_index_count_cached": True,
                     "shadow_index_source": payload.get("shadow_index_source")
                     or "sqlite_stats",
                     "shadow_index_last_seq": _safe_int(
@@ -1538,19 +1553,30 @@ class PredictiveTrainerManager:
                     str(cached.get("shadow_index_source") or "")
                     != self._shadow_index_payload_source()
                 ):
-                    return self._read_shadow_stats_sync()
+                    return stale_cached(cached, "shadow_index_source_mismatch")
                 if self._shadow_index_payload_source() == "runtime_analytics" and str(
                     cached.get("shadow_corpus_instance_id") or ""
                 ).strip() != _runtime_shadow_corpus_instance_id(
                     self._shadow_stats_path()
                 ):
-                    return self._read_shadow_stats_sync()
+                    return stale_cached(cached, "shadow_corpus_identity_mismatch")
                 if (
                     cached["shadow_index_count_refreshed_at"] is not None
                     or cached["current_shadow_entry_count"] > 0
                 ):
                     return cached
-        return self._read_shadow_stats_sync()
+                return stale_cached(cached, "shadow_index_cache_empty")
+
+        bootstrap = _default_shadow_index_stats_cache()
+        bootstrap["shadow_index_source"] = self._shadow_index_payload_source()
+        bootstrap["shadow_index_probe_state"] = "bootstrapping"
+        bootstrap["shadow_index_probe_error"] = "shadow_index_cache_missing"
+        if self._shadow_index_payload_source() == "runtime_analytics":
+            bootstrap["shadow_corpus_instance_id"] = _runtime_shadow_corpus_instance_id(
+                self._shadow_stats_path()
+            )
+            bootstrap["shadow_corpus_family_id"] = SHADOW_CORPUS_FAMILY_ID
+        return bootstrap
 
     def _shadow_index_probe_age_secs(
         self, stats: dict[str, Any] | None = None

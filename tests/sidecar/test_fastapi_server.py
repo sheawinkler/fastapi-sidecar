@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import httpx
 import pytest
@@ -15,9 +16,24 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
-def _fresh_import_fastapi_server(monkeypatch: pytest.MonkeyPatch) -> object:
-    """Import src.api.fastapi_server fresh (respecting current env vars)."""
+def _fresh_import_fastapi_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> ModuleType:
+    """Import the server fresh with trainer storage isolated to this test."""
 
+    trainer_repo = tmp_path / "trainer_algo"
+    trainer_repo.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PREDICTIVE_SHADOW_SOURCE", "local_sqlite")
+    monkeypatch.setenv(
+        "SIDECAR_PREDICTIVE_TRAINER_ALGO_REPO_DIR",
+        str(trainer_repo),
+    )
+    monkeypatch.setenv(
+        "SIDECAR_PREDICTIVE_TRAINER_DATA_DIR",
+        str(tmp_path / "trainer_data"),
+    )
+    monkeypatch.setenv("SIDECAR_PREDICTIVE_TRAINER_ENABLED", "false")
     module_name = "src.api.fastapi_server"
     if module_name in sys.modules:
         del sys.modules[module_name]
@@ -29,7 +45,7 @@ def sidecar_server_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ENSEMBLE_STUB", "true")
     monkeypatch.setenv("SIGNAL_CACHE_ENABLED", "false")
     monkeypatch.setenv("CALIBRATOR_ROOT", str(tmp_path / "calibrator"))
-    return _fresh_import_fastapi_server(monkeypatch)
+    return _fresh_import_fastapi_server(monkeypatch, tmp_path)
 
 
 def test_health_includes_schema_and_calibrator_status(sidecar_server_module):
@@ -71,7 +87,7 @@ def test_signal_feed_uses_api_key_header(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("SIGNAL_FEED_API_KEY", "test-key-123")
     monkeypatch.setenv("SIGNAL_FEED_API_HEADER", "x-api-key")
 
-    module = _fresh_import_fastapi_server(monkeypatch)
+    module = _fresh_import_fastapi_server(monkeypatch, tmp_path)
     observed = {}
 
     class _DummyResponse:
@@ -127,7 +143,7 @@ def test_signal_cache_disables_missing_default_feed(
     monkeypatch.setenv("CALIBRATOR_ROOT", str(tmp_path / "calibrator"))
     monkeypatch.delenv("SIGNAL_FEED_URL", raising=False)
 
-    module = _fresh_import_fastapi_server(monkeypatch)
+    module = _fresh_import_fastapi_server(monkeypatch, tmp_path)
 
     class _DummyAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -161,7 +177,7 @@ def test_signal_cache_keeps_warning_for_explicit_feed_404(
     monkeypatch.setenv("CALIBRATOR_ROOT", str(tmp_path / "calibrator"))
     monkeypatch.setenv("SIGNAL_FEED_URL", "http://127.0.0.1:8075/custom-feed")
 
-    module = _fresh_import_fastapi_server(monkeypatch)
+    module = _fresh_import_fastapi_server(monkeypatch, tmp_path)
 
     class _DummyAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -383,7 +399,7 @@ def test_feedback_writes_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CALIBRATOR_ROOT", str(tmp_path / "calibrator"))
     monkeypatch.setenv("SIDECAR_DATA_DIR", str(tmp_path / "sidecar_data"))
 
-    module = _fresh_import_fastapi_server(monkeypatch)
+    module = _fresh_import_fastapi_server(monkeypatch, tmp_path)
 
     payload = {
         "token": "SOL/USDC",
@@ -462,7 +478,7 @@ def test_predict_applies_calibrator_when_present(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("SIGNAL_CACHE_ENABLED", "false")
     monkeypatch.setenv("CALIBRATOR_ROOT", str(calibrator_root))
 
-    module = _fresh_import_fastapi_server(monkeypatch)
+    module = _fresh_import_fastapi_server(monkeypatch, tmp_path)
 
     payload = {
         "token": "SOL/USDC",
@@ -548,3 +564,30 @@ def test_trainer_endpoints_are_exposed(sidecar_server_module, monkeypatch: pytes
     assert active_model.json()["training_rows"] == 1234
     assert candidate_model.status_code == 200
     assert candidate_model.json()["run_id"] == "run-123"
+
+
+def test_run_server_reuses_existing_app_when_reload_is_disabled(
+    sidecar_server_module,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    observed = {}
+
+    class _DummyUvicorn:
+        @staticmethod
+        def run(application, **kwargs):
+            observed["application"] = application
+            observed["kwargs"] = kwargs
+
+    monkeypatch.setitem(sys.modules, "uvicorn", _DummyUvicorn())
+    monkeypatch.setenv("API_HOST", "127.0.0.1")
+    monkeypatch.setenv("API_PORT", "8288")
+    monkeypatch.setenv("API_RELOAD", "false")
+
+    sidecar_server_module.run_server()
+
+    assert observed["application"] is sidecar_server_module.app
+    assert observed["kwargs"] == {
+        "host": "127.0.0.1",
+        "port": 8288,
+        "reload": False,
+    }

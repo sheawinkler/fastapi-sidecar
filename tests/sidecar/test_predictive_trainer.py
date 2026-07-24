@@ -1522,8 +1522,9 @@ def test_runtime_analytics_alpha_rows_do_not_advance_incremental_sequence(
     assert after_canonical["shadow_index_last_seq"] == 2000
 
 
-def test_runtime_analytics_invalidates_prior_selector_cache_and_manifest(
+def test_runtime_analytics_selector_recount_is_deferred_until_async_start(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     runtime_db = tmp_path / "runtime_analytics.sqlite"
     config = replace(
@@ -1543,23 +1544,6 @@ def test_runtime_analytics_invalidates_prior_selector_cache_and_manifest(
         shadow_corpus_instance_id=old_instance_id,
         shadow_corpus_last_seq=1000,
     )
-
-    manager = PredictiveTrainerManager(config)
-    stats = manager._shadow_index_stats_cache
-    default_state = manager._default_scheduler_state()
-
-    assert stats["shadow_corpus_instance_id"] == (
-        predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
-    )
-    assert predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT in str(
-        stats["shadow_corpus_instance_id"]
-    )
-    assert predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_VERSION == "v2"
-    assert stats["shadow_corpus_instance_id"] != old_instance_id
-    assert default_state["last_trigger_reason"] == "bootstrap_current_shadow_index"
-    assert default_state["last_trigger_shadow_entry_count"] == 3
-    assert manager._latest_completed_shadow_baseline(stats) == (None, None)
-
     runtime_stat = runtime_db.stat()
     config.scheduler_state_path.parent.mkdir(parents=True, exist_ok=True)
     config.scheduler_state_path.write_text(
@@ -1581,14 +1565,50 @@ def test_runtime_analytics_invalidates_prior_selector_cache_and_manifest(
         encoding="utf-8",
     )
 
-    reloaded = PredictiveTrainerManager(config)._shadow_index_stats_cache
+    read_calls: list[Path] = []
+    real_reader = predictive_trainer._read_runtime_shadow_stats
 
-    assert reloaded["shadow_index_incremental"] is False
-    assert reloaded["current_shadow_entry_count"] == 3
-    assert reloaded["shadow_index_last_seq"] == 1002
-    assert reloaded["shadow_corpus_instance_id"] == (
-        predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+    def tracked_reader(path: Path, cached=None):
+        read_calls.append(path)
+        return real_reader(path, cached)
+
+    monkeypatch.setattr(
+        predictive_trainer,
+        "_read_runtime_shadow_stats",
+        tracked_reader,
     )
+
+    manager = PredictiveTrainerManager(config)
+
+    assert read_calls == []
+    cached = manager._shadow_index_stats_cache
+    assert cached["shadow_corpus_instance_id"] == old_instance_id
+    assert cached["shadow_index_probe_state"] == "stale_cached"
+    assert cached["shadow_index_probe_error"] == "shadow_corpus_identity_mismatch"
+
+    async def start_and_stop() -> None:
+        await manager.start()
+        try:
+            assert read_calls == [runtime_db]
+            refreshed = manager._shadow_index_stats_cache
+            assert refreshed["shadow_index_incremental"] is False
+            assert refreshed["current_shadow_entry_count"] == 3
+            assert refreshed["shadow_index_last_seq"] == 1002
+            assert refreshed["shadow_corpus_instance_id"] == (
+                predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+            )
+            assert (
+                predictive_trainer.RUNTIME_ANALYTICS_PREDICTIVE_V1_SELECTOR_FINGERPRINT
+                in str(refreshed["shadow_corpus_instance_id"])
+            )
+            default_state = manager._default_scheduler_state()
+            assert default_state["last_trigger_reason"] == "bootstrap_current_shadow_index"
+            assert default_state["last_trigger_shadow_entry_count"] == 3
+            assert manager._latest_completed_shadow_baseline(refreshed) == (None, None)
+        finally:
+            await manager.shutdown()
+
+    asyncio.run(start_and_stop())
 
 
 def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Path):
