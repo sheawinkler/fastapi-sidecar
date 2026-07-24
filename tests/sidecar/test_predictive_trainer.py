@@ -1611,6 +1611,201 @@ def test_runtime_analytics_selector_recount_is_deferred_until_async_start(
     asyncio.run(start_and_stop())
 
 
+def test_scheduler_startup_coalesces_runtime_recount_across_training_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=True,
+        scheduler_config_source="test_enabled",
+        scheduler_disabled_reason=None,
+        scheduler_poll_secs=3600,
+        max_staleness_secs=1,
+    )
+    _write_runtime_shadow_rows(runtime_db, 3)
+    _write_completed_manifest(
+        config,
+        run_id="run-stale",
+        raw_shadow_entry_count=1,
+        shadow_corpus_instance_id=(
+            predictive_trainer._runtime_shadow_corpus_instance_id(runtime_db)
+        ),
+        shadow_corpus_last_seq=1000,
+    )
+
+    read_calls: list[Path] = []
+    real_reader = predictive_trainer._read_runtime_shadow_stats
+
+    def tracked_reader(path: Path, cached=None):
+        read_calls.append(path)
+        return real_reader(path, cached)
+
+    monkeypatch.setattr(
+        predictive_trainer,
+        "_read_runtime_shadow_stats",
+        tracked_reader,
+    )
+
+    manager = PredictiveTrainerManager(config)
+    cycle_entered = threading.Event()
+    cycle_release = threading.Event()
+
+    def run_cycle_stub(*, run_id: str, requested_by: str, auto_promote: bool | None):
+        manager._ensure_shadow_index_stats_cache_fresh_sync()
+        cycle_entered.set()
+        cycle_release.wait(timeout=5.0)
+
+    monkeypatch.setattr(manager, "_run_cycle_sync", run_cycle_stub)
+
+    async def start_and_stop() -> None:
+        await manager.start()
+        try:
+            for _ in range(100):
+                if cycle_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert cycle_entered.is_set()
+            assert manager._scheduler_cycle_ok_count == 1
+            assert read_calls == [runtime_db]
+        finally:
+            cycle_release.set()
+            await manager.shutdown()
+
+    asyncio.run(start_and_stop())
+
+
+@pytest.mark.asyncio
+async def test_snapshot_loop_retries_scheduler_after_initial_start_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        scheduler_enabled=True,
+        scheduler_config_source="test_enabled",
+        scheduler_disabled_reason=None,
+        scheduler_poll_secs=3600,
+    )
+    _write_runtime_shadow_rows(runtime_db, 1)
+    manager = PredictiveTrainerManager(config)
+    manager._snapshot_refresh_secs = 0.01
+    ensure_calls = 0
+    real_ensure = manager._ensure_shadow_index_stats_cache_fresh
+
+    async def flaky_ensure() -> dict[str, object]:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        if ensure_calls == 1:
+            raise RuntimeError("transient startup refresh failure")
+        return await real_ensure()
+
+    monkeypatch.setattr(manager, "_ensure_shadow_index_stats_cache_fresh", flaky_ensure)
+
+    try:
+        with pytest.raises(RuntimeError, match="transient startup refresh failure"):
+            await manager.start()
+        for _ in range(100):
+            if manager._scheduler_task is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert ensure_calls >= 2
+        assert manager._snapshot_task is not None
+        assert manager._scheduler_task is not None
+        assert not manager._scheduler_task.done()
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_cache_refreshes_when_only_wal_sidecar_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    runtime_db = tmp_path / "runtime_analytics.sqlite"
+    config = replace(
+        _make_config(tmp_path),
+        shadow_source="runtime_analytics",
+        runtime_analytics_db_path=runtime_db,
+        scheduler_poll_secs=3600,
+    )
+    _write_runtime_shadow_rows(runtime_db, 3)
+
+    writer = sqlite3.connect(str(runtime_db))
+    manager: PredictiveTrainerManager | None = None
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+
+        read_calls: list[Path] = []
+        real_reader = predictive_trainer._read_runtime_shadow_stats
+
+        def tracked_reader(path: Path, cached=None):
+            read_calls.append(path)
+            return real_reader(path, cached)
+
+        monkeypatch.setattr(
+            predictive_trainer,
+            "_read_runtime_shadow_stats",
+            tracked_reader,
+        )
+        manager = PredictiveTrainerManager(config)
+
+        first = await manager._ensure_shadow_index_stats_cache_fresh()
+        assert first["current_shadow_entry_count"] == 3
+        assert read_calls == [runtime_db]
+        main_stat_before = runtime_db.stat()
+
+        writer.execute(
+            """
+            INSERT INTO telemetry_queue (kind, file_name, timestamp_ms, payload_json)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                "memmcp_runtime_blob:arena",
+                "arena__outcomes__predictive_candidate_firehose_3.json",
+                2000,
+                json.dumps(_runtime_shadow_payload(3)),
+            ),
+        )
+        writer.commit()
+
+        main_stat_after = runtime_db.stat()
+        assert main_stat_after.st_size == main_stat_before.st_size
+        assert main_stat_after.st_mtime_ns == main_stat_before.st_mtime_ns
+        wal_path = Path(f"{runtime_db}-wal")
+        assert wal_path.exists()
+        assert wal_path.stat().st_size > 0
+
+        refreshed = await manager._ensure_shadow_index_stats_cache_fresh()
+
+        assert read_calls == [runtime_db, runtime_db]
+        assert refreshed["current_shadow_entry_count"] == 4
+        assert refreshed["shadow_index_wal_size_bytes"] > 0
+
+        restored_manager = PredictiveTrainerManager(config)
+        try:
+            restored = restored_manager._shadow_index_stats_cache
+            assert restored["shadow_index_wal_size_bytes"] == refreshed[
+                "shadow_index_wal_size_bytes"
+            ]
+            assert restored["shadow_index_wal_mtime_ns"] == refreshed[
+                "shadow_index_wal_mtime_ns"
+            ]
+        finally:
+            await restored_manager.shutdown()
+    finally:
+        if manager is not None:
+            await manager.shutdown()
+        writer.close()
+
+
 def test_runtime_alpha_rows_do_not_affect_schedule_lag_or_freshness(tmp_path: Path):
     runtime_db = tmp_path / "runtime_analytics.sqlite"
     config = replace(

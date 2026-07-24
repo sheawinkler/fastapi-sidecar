@@ -330,6 +330,8 @@ def _default_shadow_index_stats_cache() -> dict[str, Any]:
         "current_shadow_entry_count": 0,
         "shadow_index_size_bytes": 0,
         "shadow_index_mtime_ns": 0,
+        "shadow_index_wal_size_bytes": 0,
+        "shadow_index_wal_mtime_ns": 0,
         "shadow_index_count_refreshed_at": None,
         "shadow_index_count_error": None,
         "shadow_index_count_cached": True,
@@ -345,6 +347,14 @@ def _default_shadow_index_stats_cache() -> dict[str, Any]:
     }
 
 
+def _sqlite_wal_stat(path: Path) -> tuple[int, int]:
+    try:
+        stat_result = Path(f"{path}-wal").stat()
+    except FileNotFoundError:
+        return 0, 0
+    return int(stat_result.st_size), int(getattr(stat_result, "st_mtime_ns", 0))
+
+
 def _read_shadow_sqlite_stats(path: Path) -> dict[str, Any]:
     payload = _default_shadow_index_stats_cache()
     payload["shadow_index_count_cached"] = False
@@ -357,6 +367,10 @@ def _read_shadow_sqlite_stats(path: Path) -> dict[str, Any]:
         stat_result = path.stat()
         payload["shadow_index_size_bytes"] = int(stat_result.st_size)
         payload["shadow_index_mtime_ns"] = int(getattr(stat_result, "st_mtime_ns", 0))
+        (
+            payload["shadow_index_wal_size_bytes"],
+            payload["shadow_index_wal_mtime_ns"],
+        ) = _sqlite_wal_stat(path)
     except Exception:
         pass
     conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
@@ -441,6 +455,10 @@ def _read_runtime_shadow_stats(
         stat_result = path.stat()
         payload["shadow_index_size_bytes"] = int(stat_result.st_size)
         payload["shadow_index_mtime_ns"] = int(getattr(stat_result, "st_mtime_ns", 0))
+        (
+            payload["shadow_index_wal_size_bytes"],
+            payload["shadow_index_wal_mtime_ns"],
+        ) = _sqlite_wal_stat(path)
     except Exception:
         pass
     conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
@@ -1111,6 +1129,7 @@ class PredictiveTrainerManager:
         self._shadow_archive_last_attempt_monotonic: float | None = None
         self._shadow_archive_last_attempt_ok: bool | None = None
         self._guidance_subscriber_count_provider: Callable[[], int] | None = None
+        self._scheduler_start_lock = asyncio.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="sidecar-trainer"
         )
@@ -1517,6 +1536,12 @@ class PredictiveTrainerManager:
                     "shadow_index_mtime_ns": _safe_int(
                         payload.get("shadow_index_mtime_ns"), 0
                     ),
+                    "shadow_index_wal_size_bytes": _safe_int(
+                        payload.get("shadow_index_wal_size_bytes"), 0
+                    ),
+                    "shadow_index_wal_mtime_ns": _safe_int(
+                        payload.get("shadow_index_wal_mtime_ns"), 0
+                    ),
                     "shadow_index_count_refreshed_at": payload.get(
                         "shadow_index_count_refreshed_at"
                     ),
@@ -1633,6 +1658,14 @@ class PredictiveTrainerManager:
             return True
         if _safe_int(payload.get("shadow_index_mtime_ns"), 0) != live_mtime_ns:
             return True
+        live_wal_size, live_wal_mtime_ns = _sqlite_wal_stat(path)
+        if _safe_int(payload.get("shadow_index_wal_size_bytes"), 0) != live_wal_size:
+            return True
+        if (
+            _safe_int(payload.get("shadow_index_wal_mtime_ns"), 0)
+            != live_wal_mtime_ns
+        ):
+            return True
         return probe_state != "available"
 
     def _shadow_index_public_payload(
@@ -1654,7 +1687,9 @@ class PredictiveTrainerManager:
         return payload
 
     def _persist_shadow_index_stats_cache(self) -> None:
-        state = self._read_scheduler_state()
+        state = self._read_scheduler_state(
+            default_shadow_stats=self._shadow_index_stats_cache
+        )
         state.update(self._shadow_index_stats_cache)
         _write_json(self.config.scheduler_state_path, state)
 
@@ -1667,6 +1702,11 @@ class PredictiveTrainerManager:
     async def _refresh_shadow_index_stats_cache(self) -> dict[str, Any]:
         return await self._run_sync_on_executor(
             self._refresh_shadow_index_stats_cache_sync
+        )
+
+    async def _ensure_shadow_index_stats_cache_fresh(self) -> dict[str, Any]:
+        return await self._run_sync_on_executor(
+            self._ensure_shadow_index_stats_cache_fresh_sync
         )
 
     def _shadow_archive_manifest(self) -> dict[str, Any] | None:
@@ -2018,13 +2058,14 @@ class PredictiveTrainerManager:
     async def _ensure_scheduler_task_running(self) -> None:
         if not self.config.scheduler_enabled:
             return
-        if self._scheduler_task and not self._scheduler_task.done():
-            return
-        if self._scheduler_task is not None:
-            self._scheduler_restart_count += 1
-        await self._refresh_shadow_index_stats_cache()
-        await self._run_sync_on_executor(self._maybe_archive_shadow_corpus_sync)
-        self._scheduler_task = asyncio.create_task(self._scheduler_loop())
+        async with self._scheduler_start_lock:
+            if self._scheduler_task and not self._scheduler_task.done():
+                return
+            if self._scheduler_task is not None:
+                self._scheduler_restart_count += 1
+            await self._ensure_shadow_index_stats_cache_fresh()
+            await self._run_sync_on_executor(self._maybe_archive_shadow_corpus_sync)
+            self._scheduler_task = asyncio.create_task(self._scheduler_loop())
 
     async def shutdown(self) -> None:
         if self._snapshot_task:
@@ -2090,7 +2131,7 @@ class PredictiveTrainerManager:
         while True:
             cycle_timestamp = _utc_iso()
             try:
-                await self._refresh_shadow_index_stats_cache()
+                await self._ensure_shadow_index_stats_cache_fresh()
                 await self._run_sync_on_executor(self._maybe_archive_shadow_corpus_sync)
                 trigger = self._scheduler_trigger_payload()
                 if trigger.get("should_start"):
@@ -2901,8 +2942,14 @@ class PredictiveTrainerManager:
             self._latest_manifest_cache[cache_key] = (now_monotonic, None)
         return None
 
-    def _default_scheduler_state(self) -> dict[str, Any]:
-        shadow_stats = self._read_shadow_stats_sync()
+    def _default_scheduler_state(
+        self, *, shadow_stats: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        shadow_stats = (
+            dict(shadow_stats)
+            if isinstance(shadow_stats, dict)
+            else self._read_shadow_stats_sync()
+        )
         current_shadow_entries = _safe_int(
             shadow_stats.get("current_shadow_entry_count"), 0
         )
@@ -2930,19 +2977,25 @@ class PredictiveTrainerManager:
             **shadow_stats,
         }
 
-    def _read_scheduler_state(self) -> dict[str, Any]:
+    def _read_scheduler_state(
+        self, *, default_shadow_stats: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         path = self.config.scheduler_state_path
         with self._state_io_lock:
             if path.exists():
                 try:
                     payload = _read_json(path)
                 except Exception:
-                    payload = self._default_scheduler_state()
+                    payload = self._default_scheduler_state(
+                        shadow_stats=default_shadow_stats
+                    )
                     _write_json(path, payload)
                     return payload
                 if isinstance(payload, dict):
                     return payload
-            payload = self._default_scheduler_state()
+            payload = self._default_scheduler_state(
+                shadow_stats=default_shadow_stats
+            )
             _write_json(path, payload)
             return payload
 
@@ -4197,7 +4250,7 @@ class PredictiveTrainerManager:
         requested_by: str,
         auto_promote: bool | None,
     ) -> dict[str, Any]:
-        await self._refresh_shadow_index_stats_cache()
+        await self._ensure_shadow_index_stats_cache_fresh()
         async with self._lock:
             self._reconcile_run_state()
             trigger = self._scheduler_trigger_payload()
@@ -4252,7 +4305,7 @@ class PredictiveTrainerManager:
     def _run_cycle_sync(
         self, *, run_id: str, requested_by: str, auto_promote: bool | None
     ) -> None:
-        self._refresh_shadow_index_stats_cache_sync()
+        self._ensure_shadow_index_stats_cache_fresh_sync()
         run_dir = self._run_dir(run_id)
         logs_dir = run_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
